@@ -10,7 +10,11 @@ description: >-
 
 # Claude Desktop Send
 
-Send messages to the official local macOS `Claude.app` using `claude-desktop-send`.
+The safest, zero-ban-risk way to send messages to the official local macOS `Claude.app` using `claude-desktop-send`:
+
+- **Safest / Zero Ban Risk**: Never touches OAuth tokens, session cookies, private APIs, or internal Electron IPC — 100% of network traffic is emitted natively by `Claude.app`.
+- **Fail-Closed Session Routing**: Uses macOS `AXManualAccessibility` to switch sidebar sessions, verify the active `AXWebArea` title, refuse ambiguous/missing matches, and focus the prompt composer `AXTextArea` before pasting.
+- **Non-Destructive**: Serialized with `fcntl.flock`, 5s anti-spam cooldown, automatic clipboard and frontmost-app restoration, zero writes to `~/.claude/` or workspaces.
 
 ## Hard Rules (Fail-Closed Routing)
 

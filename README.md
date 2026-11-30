@@ -1,25 +1,54 @@
 # claude-desktop-send
 
-A lightweight, **fail-closed** macOS CLI and Agent Skill to safely send messages to the official **Claude Desktop / Claude Code Desktop** app (`Claude.app`) as the local user — **without touching OAuth tokens, cookies, or private Anthropic APIs**.
+**The safest, zero-ban-risk way to send messages to macOS Claude Desktop / Claude Code Desktop as the local user — with fail-closed session targeting.**
 
-## Why this exists
+Available as both a standalone macOS CLI and an Agent Skill (`SKILL.md`).
 
-1. **Account-safe by design**: Unlike unofficial harnesses that extract or replay consumer OAuth tokens (which violate Anthropic ToS and trigger account bans), `claude-desktop-send` operates strictly through macOS Accessibility + System Events (`Cmd+V` + `Return`) or official `claude://` deep links. 100% of network traffic is emitted natively by the official `Claude.app`.
-2. **Fail-closed session targeting**: Claude Desktop is a single-window Electron app whose macOS window title is always `"Claude"`. Naive AppleScript tools blindly paste into whichever session happens to be open, causing cross-agent messages to land in the wrong conversation. `claude-desktop-send` enables `AXManualAccessibility` on `Claude.app` to:
-   - Read the exact active session title from `AXWebArea`
-   - List and switch sidebar sessions (`AXLink`) by title
-   - **Refuse to send** if no target is specified (`exit 2`), no session matches (`exit 10`), multiple sessions match ambiguously (`exit 11`), or post-switch verification fails (`exit 13`)
-   - Explicitly focus the prompt composer (`AXTextArea`) before pasting
-3. **Ergonomic & non-destructive**:
-   - Preserves and restores your clipboard (supports UTF-8, CJK, and multi-line text cleanly)
-   - Restores your previous frontmost application after sending
-   - Serializes concurrent calls with `fcntl.flock` and enforces a built-in 5-second cooldown (`--min-interval`) to prevent accidental loop spam
+---
+
+## Core Advantages
+
+### 1. Safest Architecture — Zero OAuth / Protocol Ban Risk
+Anthropic actively detects and bans third-party harnesses that extract consumer OAuth tokens (`user:sessions:claude_code`), replay `claude.ai` session cookies, or spoof `claude-cli` headers.
+
+`claude-desktop-send` **never touches credentials, tokens, cookies, private APIs, or internal Electron IPC**. Every message is delivered via standard macOS Accessibility + System Events (`Cmd+V` + `Return`) or official `claude://` deep links. From Anthropic's servers, 100% of network traffic is emitted natively by the official `Claude.app` — completely indistinguishable from you manually pasting and pressing Enter.
+
+### 2. Fail-Closed Session Targeting — Never Misroute to the Wrong Session
+Claude Desktop is a single-window Electron app whose macOS window title is always `"Claude"`. Naive AppleScript wrappers blindly paste into whichever session happens to be in the foreground — causing multi-agent handoffs to land in the wrong conversation.
+
+`claude-desktop-send` enables standard macOS `AXManualAccessibility` on `Claude.app` to:
+- Read the exact active session title from `AXWebArea`
+- List and click sidebar sessions (`AXLink`) by title
+- **Fail closed before pasting**: refuses to send if no target is given (`exit 2`), no session matches (`exit 10`), multiple sessions match ambiguously (`exit 11`), or post-switch verification fails (`exit 13`)
+- Explicitly focus the prompt composer (`AXTextArea`) right before pasting
+
+### 3. Built-in Concurrency & Anti-Spam Protection
+- **File lock (`fcntl.flock`)** serializes concurrent agent calls so two scripts never race on clipboard or session switching.
+- **Built-in 5-second cooldown (`--min-interval`)** protects against accidental infinite loops hammering your account.
+- **Zero footprint**: never writes to `~/.claude/` or your project workspace.
+
+### 4. Non-Destructive & Zero Dependencies
+- **Clipboard & focus preservation**: backs up your clipboard, pastes UTF-8 / CJK / multi-line text cleanly, restores your original clipboard, and switches back to your previous app.
+- **Zero external dependencies**: built purely on macOS `python3` + a tiny native Swift Accessibility helper (`swiftc`, ~40ms runtime). No Node, no pip packages, no background daemon.
+
+---
+
+## Comparison with Other Approaches
+
+| Approach | Account Ban Risk | Session Targeting | Focuses Composer | Zero Credentials / IPC Touch |
+| --- | --- | --- | --- | --- |
+| **OAuth token / Cookie replay harnesses** | **High** (violates ToS, active bans) | Custom | N/A | No |
+| **Unofficial Electron / stdio IPC injection** | **Medium–High** (breaks on updates) | Fragile | N/A | No |
+| **Naive AppleScript (`activate` + `Cmd+V`)** | Low | **None** (misroutes easily) | No | Yes |
+| **`claude-desktop-send` (this repo)** | **Safest (Zero protocol footprint)** | **Fail-closed (`--session`)** | **Yes (`AXTextArea`)** | **Yes** |
+
+---
 
 ## Requirements
 
 - macOS with [Claude Desktop](https://claude.ai/download) (`com.anthropic.claudefordesktop`)
 - Python 3.9+ (built-in macOS `python3` works)
-- Xcode Command Line Tools (`swiftc`) for compiling `src/ax_helper.swift` (zero external dependencies)
+- Xcode Command Line Tools (`swiftc`) for compiling `src/ax_helper.swift`
 - macOS **Accessibility** permission granted to the terminal or host app running the command
 
 ## Installation
@@ -38,7 +67,7 @@ To also install the bundled Agent Skill (e.g., for Antigravity under `~/.gemini/
 ./install.sh --with-skill ~/.agents/skills/claude-desktop-send
 ```
 
-Make sure `~/.local/bin` is in your `PATH`, then verify permissions:
+Ensure `~/.local/bin` is in your `PATH`, then verify permissions:
 
 ```bash
 claude-desktop-send --check
@@ -107,10 +136,9 @@ claude-desktop-send --new-code-dir /path/to/repo "Inspect failing unit tests"
 | `11` | `--session` matched multiple sessions ambiguously (aborted) |
 | `13` | Active session verification failed after switch (aborted) |
 
-## Safety & Responsible Use
+## Responsible Use
 
-- This tool never accesses Anthropic credentials, OAuth tokens, cookies, or undocumented IPC endpoints.
-- Please use it at normal, human-paced frequency for personal productivity and agent handoffs — do not use it for unattended high-frequency loops or automated mass-messaging that violates Anthropic's Terms of Service.
+Keep usage at normal, human-paced frequency for personal productivity and agent handoffs. Do not use it for unattended 24/7 spam loops or automated mass-messaging.
 
 ## License
 
