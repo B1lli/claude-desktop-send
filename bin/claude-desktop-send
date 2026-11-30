@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""
+claude-desktop-send: Safely send messages to macOS Claude Desktop / Claude Code Desktop
+as the local user, with fail-closed session targeting and verification.
+
+Safety principles:
+- Never touches OAuth tokens, cookies, or private Anthropic APIs. All network traffic
+  is emitted natively by the official Claude.app.
+- Fail-closed session routing: requires an explicit target (--session, --new,
+  --new-code-dir, or --current). When --session is given, switches via macOS
+  Accessibility (AXManualAccessibility), verifies the active AXWebArea title, refuses
+  ambiguous/missing matches, and explicitly focuses the prompt composer before pasting.
+- Serialized via file lock + built-in cooldown guard to prevent concurrent races or
+  accidental loop spam.
+- Preserves and restores the user's clipboard and previous frontmost application.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AX_SWIFT_SRC = REPO_ROOT / "src" / "ax_helper.swift"
+CACHE_DIR = Path.home() / ".cache" / "claude-desktop-send"
+AX_BIN = CACHE_DIR / "ax_helper"
+LAST_SEND_FILE = CACHE_DIR / "last_send_epoch"
+LOCK_FILE = CACHE_DIR / "send.lock"
+DEFAULT_MIN_INTERVAL_SEC = 5.0
+
+
+def run_osascript(script: str, args: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+    cmd = ["osascript", "-e", script]
+    if args:
+        cmd.extend(args)
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def get_frontmost_app() -> str | None:
+    res = run_osascript(
+        'tell application "System Events" to get name of first process whose frontmost is true'
+    )
+    if res.returncode == 0:
+        name = res.stdout.strip()
+        return name or None
+    return None
+
+
+def is_claude_running() -> bool:
+    res = run_osascript(
+        'tell application "System Events" to return (exists process "Claude")'
+    )
+    return res.returncode == 0 and res.stdout.strip().lower() == "true"
+
+
+def ensure_ax_helper() -> Path:
+    """Compile src/ax_helper.swift into ~/.cache/claude-desktop-send/ax_helper if needed."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if not AX_SWIFT_SRC.exists():
+        print(f"Error: missing Accessibility helper source: {AX_SWIFT_SRC}", file=sys.stderr)
+        sys.exit(1)
+
+    needs_build = (
+        not AX_BIN.exists()
+        or AX_BIN.stat().st_mtime < AX_SWIFT_SRC.stat().st_mtime
+    )
+    if needs_build:
+        tmp_bin = CACHE_DIR / f"ax_helper.tmp.{os.getpid()}"
+        res = subprocess.run(
+            ["swiftc", "-O", str(AX_SWIFT_SRC), "-o", str(tmp_bin)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            if tmp_bin.exists():
+                tmp_bin.unlink(missing_ok=True)
+            print(
+                "Error: failed to compile ax_helper.swift (requires Xcode Command Line Tools: `xcode-select --install`).\n"
+                f"{res.stderr.strip()}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        tmp_bin.replace(AX_BIN)
+    return AX_BIN
+
+
+def run_ax(*ax_args: str) -> tuple[int, dict[str, Any]]:
+    helper = ensure_ax_helper()
+    res = subprocess.run([str(helper), *ax_args], capture_output=True, text=True)
+    raw = (res.stdout or "").strip()
+    if raw:
+        try:
+            return res.returncode, json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+    return res.returncode, {"ok": False, "error": (res.stderr or raw or "ax_helper_failed").strip()}
+
+
+def read_clipboard() -> bytes | None:
+    res = subprocess.run(["pbpaste"], capture_output=True)
+    if res.returncode == 0:
+        return res.stdout
+    return None
+
+
+def write_clipboard(data: bytes) -> None:
+    subprocess.run(["pbcopy"], input=data, check=True)
+
+
+def enforce_cooldown(min_interval: float) -> None:
+    if min_interval <= 0:
+        return
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    if LAST_SEND_FILE.exists():
+        try:
+            last = float(LAST_SEND_FILE.read_text().strip())
+            elapsed = now - last
+            if elapsed < min_interval:
+                wait = min_interval - elapsed
+                print(
+                    f"[cooldown] Last send was {elapsed:.1f}s ago (< {min_interval:.1f}s). "
+                    f"Wait {wait:.1f}s or pass --min-interval.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+        except ValueError:
+            pass
+
+
+def record_send_time() -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    LAST_SEND_FILE.write_text(f"{time.time():.3f}\n")
+
+
+def load_message(args: argparse.Namespace) -> str:
+    if args.file:
+        return Path(args.file).read_text(encoding="utf-8")
+    if args.message == "-":
+        return sys.stdin.read()
+    if args.message is not None:
+        return args.message
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    print("Error: message required (positional argument, --file, or stdin).", file=sys.stderr)
+    sys.exit(1)
+
+
+def print_accessibility_help() -> None:
+    print(
+        "\nGrant macOS Accessibility permission once:\n"
+        "  1. Open System Settings -> Privacy & Security -> Accessibility\n"
+        "     (or run: open 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility')\n"
+        "  2. Enable the app running this command (e.g., Antigravity / Terminal / iTerm2).",
+        file=sys.stderr,
+    )
+
+
+def activate_claude(window_match: str | None, delay: float) -> None:
+    script = r'''
+on run argv
+  set winMatch to item 1 of argv
+  set delaySec to (item 2 of argv) as real
+  tell application "Claude" to activate
+  delay delaySec
+  if winMatch is not "" then
+    tell application "System Events"
+      tell process "Claude"
+        set matched to false
+        repeat with w in windows
+          try
+            if (name of w) contains winMatch then
+              perform action "AXRaise" of w
+              set matched to true
+              exit repeat
+            end if
+          end try
+        end repeat
+        if not matched then
+          error "No Claude window title contains: " & winMatch
+        end if
+      end tell
+    end tell
+    delay 0.15
+  end if
+end run
+'''
+    res = run_osascript(script, [window_match or "", f"{delay:.2f}"])
+    if res.returncode != 0:
+        print(f"Error activating Claude: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+        sys.exit(1)
+
+
+def trigger_new_session() -> None:
+    script = r'''
+tell application "System Events"
+  tell process "Claude"
+    keystroke "n" using command down
+  end tell
+end tell
+'''
+    res = run_osascript(script)
+    if res.returncode != 0:
+        print(f"Error triggering Cmd+N: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+        sys.exit(1)
+    time.sleep(0.6)
+
+
+def paste_and_optionally_send(dry_run: bool) -> None:
+    script = r'''
+on run argv
+  set doSend to item 1 of argv
+  tell application "System Events"
+    tell process "Claude"
+      keystroke "v" using command down
+      if doSend is "1" then
+        delay 0.2
+        key code 36
+      end if
+    end tell
+  end tell
+end run
+'''
+    res = run_osascript(script, ["0" if dry_run else "1"])
+    if res.returncode != 0:
+        print(f"Error pasting/sending: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+        sys.exit(1)
+
+
+def restore_app(prev_app: str | None) -> None:
+    if prev_app and prev_app != "Claude":
+        run_osascript(
+            'on run argv\n  tell application (item 1 of argv) to activate\nend run',
+            [prev_app],
+        )
+
+
+def handle_ax_error(code: int, data: dict[str, Any]) -> None:
+    err = data.get("error", "unknown_error")
+    if err == "accessibility_not_trusted":
+        print("Error: macOS Accessibility permission is not granted.", file=sys.stderr)
+        print_accessibility_help()
+        sys.exit(3)
+    if err == "claude_not_running":
+        print("Error: Claude.app is not running. Please open Claude Desktop first.", file=sys.stderr)
+        sys.exit(4)
+    if err == "session_not_found":
+        print(
+            f"Error: no sidebar session matched {data.get('query')!r} "
+            f"(current active session: {data.get('current')!r}). Refusing to send.",
+            file=sys.stderr,
+        )
+        avail = data.get("available") or []
+        if avail:
+            print("Visible sessions (first 15):", file=sys.stderr)
+            for s in avail[:15]:
+                print(f"  - {s}", file=sys.stderr)
+        sys.exit(10)
+    if err == "session_ambiguous":
+        print(
+            f"Error: session query {data.get('query')!r} matched multiple sessions. "
+            "Pass a more specific substring or --exact-session. Refusing to send.",
+            file=sys.stderr,
+        )
+        for m in data.get("matches") or []:
+            print(f"  - {m}", file=sys.stderr)
+        sys.exit(11)
+    if err in ("verify_failed", "session_mismatch"):
+        print(
+            f"Error: active session verification failed (expected {data.get('expected') or data.get('query')!r}, "
+            f"actual {data.get('current')!r}). Refusing to send.",
+            file=sys.stderr,
+        )
+        sys.exit(13)
+    print(f"Error ({err}, code={code}): {json.dumps(data, ensure_ascii=False)}", file=sys.stderr)
+    sys.exit(code or 1)
+
+
+def send_via_ui(
+    message: str,
+    *,
+    session_query: str | None,
+    exact_session: bool,
+    new_session: bool,
+    dry_run: bool,
+    stay: bool,
+    window_match: str | None,
+    delay: float,
+    switch_timeout: float,
+) -> dict[str, Any]:
+    if not is_claude_running():
+        print("Error: Claude.app is not running. Please open Claude Desktop first.", file=sys.stderr)
+        sys.exit(4)
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "w") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        if not dry_run:
+            enforce_cooldown(delay_min_interval := getattr(send_via_ui, "_min_interval", DEFAULT_MIN_INTERVAL_SEC))
+            _ = delay_min_interval
+
+        prev_app = None if stay else get_frontmost_app()
+        saved_clipboard = read_clipboard()
+
+        try:
+            activate_claude(window_match, delay)
+
+            target_title = ""
+            switched = False
+
+            if new_session:
+                trigger_new_session()
+                code, info = run_ax("focus-composer")
+                if code != 0 or not info.get("ok"):
+                    handle_ax_error(code, info)
+                target_title = info.get("sessionTitle") or "(new session)"
+            elif session_query:
+                sel_args = ["select", session_query, "--timeout", f"{switch_timeout:.2f}"]
+                if exact_session:
+                    sel_args.append("--exact")
+                code, sel = run_ax(*sel_args)
+                if code != 0 or not sel.get("ok"):
+                    handle_ax_error(code, sel)
+                target_title = sel.get("sessionTitle", "")
+                switched = bool(sel.get("switched"))
+
+                # Final fail-closed check right before pasting: confirm active session
+                # STILL matches and focus the composer AXTextArea.
+                fc_args = ["focus-composer", "--expected", session_query]
+                if exact_session:
+                    fc_args.append("--exact")
+                code2, fc = run_ax(*fc_args)
+                if code2 != 0 or not fc.get("ok"):
+                    handle_ax_error(code2, fc)
+                target_title = fc.get("sessionTitle", target_title)
+            else:
+                # Explicit --current mode: still focus composer and capture active title
+                code, fc = run_ax("focus-composer")
+                if code != 0 or not fc.get("ok"):
+                    handle_ax_error(code, fc)
+                target_title = fc.get("sessionTitle", "")
+
+            write_clipboard(message.encode("utf-8"))
+            time.sleep(0.08)
+            paste_and_optionally_send(dry_run)
+
+            if not dry_run:
+                record_send_time()
+
+            time.sleep(0.25)
+            return {
+                "ok": True,
+                "session": target_title,
+                "switched": switched,
+                "dryRun": dry_run,
+                "chars": len(message),
+            }
+        finally:
+            if saved_clipboard is not None:
+                try:
+                    write_clipboard(saved_clipboard)
+                except Exception:
+                    pass
+            restore_app(prev_app)
+
+
+def cmd_check() -> int:
+    running = is_claude_running()
+    print(f"Claude.app running: {'yes' if running else 'no'}")
+    if not running:
+        return 4
+    code, data = run_ax("current")
+    if code == 0 and data.get("ok"):
+        print("macOS Accessibility: granted")
+        print(f"Active session: {data.get('sessionTitle')!r}")
+        print(f"Composer detected: {'yes' if data.get('hasComposer') else 'no'}")
+        return 0
+    if data.get("error") == "accessibility_not_trusted":
+        print("macOS Accessibility: NOT granted")
+        print_accessibility_help()
+        return 3
+    print(f"Accessibility check warning: {json.dumps(data, ensure_ascii=False)}")
+    return code or 1
+
+
+def cmd_current(as_json: bool) -> int:
+    code, data = run_ax("current")
+    if code != 0 or not data.get("ok"):
+        handle_ax_error(code, data)
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        print(data.get("sessionTitle", ""))
+    return 0
+
+
+def cmd_list_sessions(as_json: bool) -> int:
+    code, data = run_ax("list")
+    if code != 0 or not data.get("ok"):
+        handle_ax_error(code, data)
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        for s in data.get("sessions") or []:
+            marker = "*" if s.get("active") else " "
+            print(f"{marker} {s.get('title', '')}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="claude-desktop-send",
+        description=(
+            "Safely send messages to macOS Claude Desktop / Claude Code Desktop as the local user "
+            "with fail-closed session targeting and verification."
+        ),
+    )
+    p.add_argument(
+        "message",
+        nargs="?",
+        help="Message text to send; pass '-' to read from stdin",
+    )
+    p.add_argument("-f", "--file", help="Read message from a UTF-8 file")
+
+    target_group = p.add_argument_group("Target selection (one required when sending)")
+    target_group.add_argument(
+        "-s",
+        "--session",
+        help="Target sidebar session by unique title substring (switches & verifies before sending; fail-closed)",
+    )
+    target_group.add_argument(
+        "--exact-session",
+        action="store_true",
+        help="Require exact case-insensitive match for --session",
+    )
+    target_group.add_argument(
+        "--new",
+        action="store_true",
+        help="Start a new session (Cmd+N) before sending",
+    )
+    target_group.add_argument(
+        "--current",
+        action="store_true",
+        help="Explicitly send to whichever session is currently open in Claude Desktop",
+    )
+    target_group.add_argument(
+        "--new-code-dir",
+        help="Open a new Code session via official claude://code/new deep link (prefills only, never auto-sends)",
+    )
+
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Switch/focus and paste into composer without pressing Return",
+    )
+    p.add_argument(
+        "--stay",
+        action="store_true",
+        help="Stay on Claude Desktop after sending instead of restoring the previous app",
+    )
+    p.add_argument(
+        "--window",
+        help="If multiple Claude windows exist, raise the window whose title contains this string",
+    )
+    p.add_argument(
+        "--delay",
+        type=float,
+        default=0.35,
+        help="Seconds to wait after activating Claude Desktop (default: 0.35)",
+    )
+    p.add_argument(
+        "--switch-timeout",
+        type=float,
+        default=3.5,
+        help="Max seconds to wait for session switch verification (default: 3.5)",
+    )
+    p.add_argument(
+        "--min-interval",
+        type=float,
+        default=DEFAULT_MIN_INTERVAL_SEC,
+        help=f"Cooldown in seconds between real sends (default: {DEFAULT_MIN_INTERVAL_SEC})",
+    )
+    p.add_argument("--check", action="store_true", help="Check Claude.app and Accessibility status")
+    p.add_argument("--show-current", action="store_true", help="Print the currently active session title")
+    p.add_argument("--list-sessions", action="store_true", help="List visible sidebar sessions")
+    p.add_argument("--json", action="store_true", help="Output structured JSON")
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.check:
+        return cmd_check()
+    if args.show_current:
+        return cmd_current(args.json)
+    if args.list_sessions:
+        return cmd_list_sessions(args.json)
+
+    # Require an explicit target to eliminate accidental sends to the wrong session
+    targets = sum(bool(x) for x in [args.session, args.new, args.current, args.new_code_dir])
+    if targets == 0:
+        code, cur = run_ax("current")
+        cur_title = cur.get("sessionTitle") if code == 0 and cur.get("ok") else "(unknown)"
+        print(
+            "Error: no target specified. To prevent misrouting messages to the wrong session,\n"
+            "specify one of:\n"
+            "  --session '<unique title substring>'   (recommended: switch & verify)\n"
+            "  --new                                  (start a new session with Cmd+N)\n"
+            "  --current                              (explicitly send to current session)\n"
+            "  --new-code-dir /path/to/repo           (official deep link, prefill only)\n"
+            f"Current active session: {cur_title!r}\n"
+            "Run `claude-desktop-send --list-sessions` to see available sessions.",
+            file=sys.stderr,
+        )
+        return 2
+    if targets > 1:
+        print(
+            "Error: --session, --new, --current, and --new-code-dir are mutually exclusive.",
+            file=sys.stderr,
+        )
+        return 2
+
+    message = load_message(args).strip()
+    if not message:
+        print("Error: message is empty.", file=sys.stderr)
+        return 1
+
+    if args.new_code_dir:
+        folder = os.path.abspath(os.path.expanduser(args.new_code_dir))
+        qs = urllib.parse.urlencode({"q": message, "folder": folder})
+        url = f"claude://code/new?{qs}"
+        subprocess.run(["open", url], check=True)
+        if args.json:
+            print(json.dumps({"ok": True, "mode": "deep_link", "folder": folder}, ensure_ascii=False))
+        else:
+            print(f"Opened official claude://code/new deep link (prefill only, folder: {folder}).")
+        return 0
+
+    send_via_ui._min_interval = args.min_interval  # type: ignore[attr-defined]
+    result = send_via_ui(
+        message,
+        session_query=args.session,
+        exact_session=args.exact_session,
+        new_session=args.new,
+        dry_run=args.dry_run,
+        stay=args.stay,
+        window_match=args.window,
+        delay=args.delay,
+        switch_timeout=args.switch_timeout,
+    )
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        action = "Pasted (dry-run, not sent)" if args.dry_run else "Sent"
+        sw = " [switched]" if result.get("switched") else ""
+        print(f"{action} to {result.get('session')!r}{sw} ({result.get('chars')} chars).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
